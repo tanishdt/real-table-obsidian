@@ -1,0 +1,27 @@
+name: Publish Obsidian release
+on:
+  push:
+    paths:
+      - '.github/workflows/release.yml'
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish plugin files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(jq -r .version manifest.json)"
+          if gh release view "$version" >/dev/null 2>&1; then
+            echo "Release $version already exists."
+            exit 0
+          fi
+          gh release create "$version" main.js manifest.json styles.css \
+            --target "$GITHUB_SHA" \
+            --title "Real Table $version" \
+            --notes "Initial release of Real Table: resizable rows and columns, editable Markdown cells, tables inside lists, and keyboard shortcuts."
