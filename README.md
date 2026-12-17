@@ -1,2 +1,43 @@
-# real-table-obsidian
-Obsidian plugin: free-size tables that work inside bullet points, with keyboard shortcuts and /real table
+# Real Table
+
+Real Table is an Obsidian plugin for editable, resizable tables, including tables nested inside bullet points.
+
+## Features
+
+- Resize columns and rows by dragging their edges.
+- Edit cells directly, with Markdown rendering when not editing.
+- Insert tables inside lists, including bullet points.
+- Convert existing Markdown tables using the command palette.
+- Add, delete, and navigate rows and columns with keyboard shortcuts.
+- Adjust the default column width in plugin settings.
+
+## Installation
+
+1. Download `main.js`, `manifest.json`, and `styles.css` from the [latest release](https://github.com/tanishdt/real-table-obsidian/releases/latest).
+2. Create a `real-table` directory inside your vault's `.obsidian/plugins/` folder and copy the three files into it.
+3. Restart Obsidian or reload the community plugin list, then enable Real Table.
+
+Requires Obsidian 1.5.0 or later.
+
+## Usage
+
+Type `/real table` in a note and select the suggestion, or run **Real Table: Insert table** from the command palette. To convert a Markdown table, place the cursor inside it and run **Real Table: Convert Markdown table at cursor**.
+
+| Shortcut | Action |
+| --- | --- |
+| Tab / Shift+Tab | Move between cells |
+| Enter | Move down (adds a row at the bottom) |
+| Shift+Enter | Insert a line break in a cell |
+| Alt+Left / Right | Insert a column |
+| Alt+Up / Down | Insert a row |
+| Alt+Backspace | Delete current row |
+| Alt+Shift+Backspace | Delete current column |
+| Ctrl/Cmd+Z | Undo |
+| Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y | Redo |
+| Escape or Ctrl/Cmd+Enter | Leave the table |
+
+Tables are stored in `realtable` code blocks in your Markdown notes. Keep a backup before converting large or important tables.
+
+## Author
+
+[Tanish Vijay](https://tanish.digital) · [GitHub](https://github.com/tanishdt)
