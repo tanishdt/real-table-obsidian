@@ -63,21 +63,22 @@ function serialize(m) {
 /* ---------- locating a block inside a note ---------- */
 
 // Group 1: everything before the fence (indentation, quote marks, a list marker).
-const OPEN = /^((?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?)(`{3,}|~{3,})realtable\s*$/;
+const OPEN = /^((?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?)(\x60{3,}|~{3,})(.*)$/;
 
 function findBlocks(lines) {
   const blocks = [];
   for (let i = 0; i < lines.length; i++) {
     const open = lines[i].match(OPEN);
     if (!open) continue;
-    const [, prefix, fence] = open;
+    const [, prefix, fence, info] = open;
     for (let j = i + 1; j < lines.length; j++) {
       const t = lines[j].replace(/^[ \t>]*/, '').trimEnd();
       if (t.startsWith(fence) && t === fence[0].repeat(t.length)) {
+        if (info.trim() !== LANG) { i = j; break; }
         const body = lines.slice(i + 1, j);
         const id = body.map((l) => l.match(/^[ \t>]*id:\s*(\S+)/)).find(Boolean);
         // The list marker appears only once; later lines get spaces of the same width.
-        const indent = prefix.replace(/(?:[-*+]|\d+[.)])[ \t]+$/, (s) => ' '.repeat(s.length));
+        const indent = prefix.replace(/(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?$/, (s) => ' '.repeat(s.length));
         blocks.push({ start: i, end: j, indent, id: id ? id[1] : '' });
         i = j;
         break;
@@ -87,9 +88,32 @@ function findBlocks(lines) {
   return blocks;
 }
 
-function pickBlock(lines, id, hint) {
+function pickBlock(lines, id) {
   const same = findBlocks(lines).filter((b) => b.id === id);
-  return same.find((b) => hint && b.start >= hint.lineStart && b.end <= hint.lineEnd) || same[0];
+  return same.length === 1 ? same[0] : undefined;
+}
+
+function bodyKey(source) {
+  return source.replace(/\r\n/g, '\n').split('\n').map((line) => line.trim()).join('\n').trim();
+}
+
+function readBody(lines, block) {
+  return bodyKey(lines.slice(block.start + 1, block.end)
+    .map((line) => line.startsWith(block.indent)
+      ? line.slice(block.indent.length)
+      : line.replace(/^[ \t>]*(?=>)/, '').replace(/^>[ \t]?/, ''))
+    .join('\n'));
+}
+
+// Only replace the exact block the widget originally rendered. Never guess
+// between identical blocks, or overwrite a change made from another editor.
+function locateForWrite(lines, originalId, baseline, replacement) {
+  const matches = findBlocks(lines).filter((block) => block.id === originalId);
+  const unchanged = matches.filter((block) => readBody(lines, block) === baseline);
+  if (unchanged.length === 1 && (!originalId || matches.length === 1)) return unchanged[0];
+  const id = replacement.match(/^id:\s*(\S+)/)?.[1];
+  const saved = id && pickBlock(lines, id);
+  return saved && readBody(lines, saved) === bodyKey(replacement) ? null : undefined;
 }
 
 /* ---------- inserting ---------- */
@@ -140,6 +164,10 @@ class RealTable extends MarkdownRenderChild {
     this.plugin = plugin;
     this.ctx = ctx;
     this.model = parse(source, plugin.settings.columnWidth);
+    this.originalId = this.model.id;
+    this.baseline = bodyKey(source);
+    this.saving = null;
+    this.saveError = false;
     this.dirty = false;
     if (!this.model.id) this.model.id = newId();
     this.timer = null;
@@ -192,6 +220,7 @@ class RealTable extends MarkdownRenderChild {
       if (m.heights[r]) tr.style.height = `${m.heights[r]}px`;
       return row.map((_, c) => this.makeCell(tr, r, c));
     });
+    if (this.saveError) this.showRecovery();
   }
 
   fitTable() {
@@ -422,6 +451,30 @@ class RealTable extends MarkdownRenderChild {
     }, r, at);
   }
 
+  tableMarkdown() {
+    return '```' + LANG + '\n' + serialize(this.model) + '\n```';
+  }
+
+  showRecovery() {
+    const prior = this.containerEl.querySelector('.real-table-recovery textarea');
+    if (prior) { prior.value = this.tableMarkdown(); return; }
+    const box = this.containerEl.createDiv({ cls: 'real-table-recovery' });
+    box.createEl('p', { text: 'Table edits aren’t saved. Copy the table into a separate note before closing this one.' });
+    const copy = box.createEl('button', { text: 'Copy table Markdown', attr: { type: 'button' } });
+    const fallback = box.createEl('textarea', { attr: { readonly: '', 'aria-label': 'Unsaved table Markdown', rows: '5' } });
+    fallback.value = this.tableMarkdown();
+    copy.addEventListener('click', async () => {
+      fallback.value = this.tableMarkdown();
+      try {
+        await navigator.clipboard.writeText(fallback.value);
+        new Notice('Real Table: table Markdown copied.');
+      } catch {
+        fallback.focus();
+        fallback.select();
+      }
+    });
+  }
+
   showMenu(e, r, c) {
     e.preventDefault();
     const menu = new Menu();
@@ -500,6 +553,8 @@ class RealTable extends MarkdownRenderChild {
 
   changed(delay) {
     this.dirty = true;
+    const recovery = this.saveError && this.containerEl.querySelector('.real-table-recovery textarea');
+    if (recovery) recovery.value = this.tableMarkdown();
     this.scheduleSave(delay);
   }
 
@@ -509,9 +564,19 @@ class RealTable extends MarkdownRenderChild {
   }
 
   async flush() {
+    if (this.saving) {
+      const ok = await this.saving;
+      return ok && this.dirty ? this.flush() : ok;
+    }
+    this.saving = this.saveNow();
+    try { return await this.saving; }
+    finally { this.saving = null; }
+  }
+
+  async saveNow() {
     window.clearTimeout(this.timer);
     // Only real edits are written, so a hand-edited block is never overwritten.
-    if (!this.dirty) return;
+    if (!this.dirty) return true;
     this.dirty = false;
     const text = serialize(this.model);
     // Saving redraws the block, so note where the cursor is to put it back.
@@ -519,18 +584,32 @@ class RealTable extends MarkdownRenderChild {
     if (at) {
       this.plugin.pendingFocus = { id: this.model.id, row: at.r, col: at.c, caret: this.getCaret(this.cells[at.r][at.c]), until: Date.now() + 2000 };
     }
-    const ok = await this.plugin.write(this.ctx, this.containerEl, this.model.id, text);
-    if (!ok) {
-      this.dirty = true;
-      new Notice('Real Table: could not save. Copy your changes before leaving this note.');
+    let ok = false;
+    try {
+      ok = await this.plugin.write(this.ctx, this.containerEl, this.originalId, this.baseline, text);
+    } catch (error) {
+      console.error('Real Table save failed:', error);
     }
+    if (ok) {
+      this.originalId = this.model.id;
+      this.baseline = bodyKey(text);
+      this.saveError = false;
+      this.containerEl.querySelector('.real-table-recovery')?.remove();
+    } else {
+      this.dirty = true;
+      if (this.plugin.pendingFocus?.id === this.model.id) this.plugin.pendingFocus = null;
+      if (!this.saveError) new Notice('Real Table: edits are not saved. Copy them before closing or reloading this note.');
+      this.saveError = true;
+      if (this.containerEl.isConnected) this.showRecovery();
+    }
+    return ok;
   }
 
   leave() {
     const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
     if (document.activeElement) document.activeElement.blur();
-    this.flush().then(() => {
-      if (!view || view.getMode() !== 'source') return;
+    this.flush().then((ok) => {
+      if (!ok || !view || view.file?.path !== this.ctx.sourcePath || view.getMode() !== 'source') return;
       const editor = view.editor;
       const block = pickBlock(editor.getValue().split('\n'), this.model.id);
       if (!block) return;
@@ -653,39 +732,39 @@ module.exports = class RealTablePlugin extends Plugin {
     this.insertTable(editor, rows);
   }
 
-  async write(ctx, el, id, text) {
-    const file = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
-    if (!file) return false;
-    const hint = el.isConnected ? ctx.getSectionInfo(el) : null;
-    const view = this.app.workspace.getLeavesOfType('markdown')
+  async write(ctx, el, originalId, baseline, text) {
+    const path = ctx.sourcePath;
+    const views = this.app.workspace.getLeavesOfType('markdown')
       .map((leaf) => leaf.view)
-      .find((v) => v.file && v.file.path === ctx.sourcePath && v.getMode() === 'source');
-
+      .filter((view) => view.file?.path === path && view.getMode() === 'source');
+    const owning = views.find((view) => view.containerEl?.contains(el));
+    const active = this.app.workspace.getActiveViewOfType(MarkdownView);
+    // Use live editor content for source mode (also when a synced editor has
+    // unsaved changes). Don't overwrite the vault behind an open editor.
+    const view = owning ?? (views.includes(active) ? active : views[0]);
     if (view) {
       const editor = view.editor;
-      const block = pickBlock(editor.getValue().split('\n'), id, hint) || this.unnamedBlock(editor.getValue().split('\n'), hint);
-      if (!block) return false;
-      const body = text.split('\n').map((l) => block.indent + l).join('\n') + '\n';
+      const lines = editor.getValue().split('\n');
+      const block = locateForWrite(lines, originalId, baseline, text);
+      if (block === undefined) return false;
+      if (block === null) return true;
+      const body = text.split('\n').map((line) => block.indent + line).join('\n') + '\n';
       editor.replaceRange(body, { line: block.start + 1, ch: 0 }, { line: block.end, ch: 0 });
       return true;
     }
-
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!file) return false;
     let found = false;
     await this.app.vault.process(file, (data) => {
-      const lines = data.split('\n');
-      const block = pickBlock(lines, id, hint) || this.unnamedBlock(lines, hint);
+      const lines = data.split(/\r?\n/);
+      const block = locateForWrite(lines, originalId, baseline, text);
+      found = block !== undefined;
       if (!block) return data;
-      found = true;
-      lines.splice(block.start + 1, block.end - block.start - 1, ...text.split('\n').map((l) => block.indent + l));
-      return lines.join('\n');
+      lines.splice(block.start + 1, block.end - block.start - 1,
+        ...text.split('\n').map((line) => block.indent + line));
+      return lines.join(data.includes('\r\n') ? '\r\n' : '\n');
     });
     return found;
-  }
-
-  // A hand-typed block has no id yet; it can only be found by where it is.
-  unnamedBlock(lines, hint) {
-    if (!hint) return undefined;
-    return findBlocks(lines).find((b) => !b.id && b.start >= hint.lineStart && b.end <= hint.lineEnd);
   }
 };
 

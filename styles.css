@@ -17,3 +17,16 @@
 .real-table-row-handle { left: 0; bottom: -4px; height: 8px; width: 100%; cursor: row-resize; }
 .real-table-col-handle:hover, .real-table-col-handle:active,
 .real-table-row-handle:hover, .real-table-row-handle:active { background: var(--interactive-accent); opacity: 0.5; }
+
+.real-table-recovery {
+  margin-top: 0.5em;
+  padding: 0.75em;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+}
+.real-table-recovery textarea {
+  display: block;
+  width: 100%;
+  margin-top: 0.5em;
+  font-family: var(--font-monospace);
+}

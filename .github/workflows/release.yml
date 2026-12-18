@@ -2,6 +2,7 @@ name: Publish Obsidian release
 on:
   push:
     paths:
+      - 'manifest.json'
       - '.github/workflows/release.yml'
     branches: [main]
   workflow_dispatch:
@@ -12,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify save regressions
+        run: node --check main.js && node --test
       - name: Publish plugin files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -24,4 +27,4 @@ jobs:
           gh release create "$version" main.js manifest.json styles.css \
             --target "$GITHUB_SHA" \
             --title "Real Table $version" \
-            --notes "Initial release of Real Table: resizable rows and columns, editable Markdown cells, tables inside lists, and keyboard shortcuts."
+            --notes "Fix saves for manually entered tables, including in lists and quotes. Prevent overwrites when a table has changed elsewhere, and offer a copyable Markdown recovery block if saving fails."

@@ -38,6 +38,8 @@ Type `/real table` in a note and select the suggestion, or run **Real Table: Ins
 
 Tables are stored in `realtable` code blocks in your Markdown notes. Keep a backup before converting large or important tables.
 
+If Real Table can’t safely find the original block, it leaves the note unchanged and offers **Copy table Markdown**. Paste the copy into a separate note before closing the edited one. A failed save from an older plugin version is not recovered by updating.
+
 ## Author
 
 [Tanish Vijay](https://tanish.digital) · [GitHub](https://github.com/tanishdt)
