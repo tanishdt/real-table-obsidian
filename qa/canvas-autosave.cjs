@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 function fixture({mode,source}) {
-  const framed=mode.startsWith('iframe-'), pasted=framed;
+  const nested=mode==='iframe-nested', framed=mode.startsWith('iframe-'), pasted=framed&&!nested;
   const root=document.querySelector('#card');
   const shell=root.querySelector('#source');
   let doc=document, owner=window;
@@ -26,12 +26,15 @@ function fixture({mode,source}) {
   };
   proto.createDiv=function(opt){return this.createEl('div',opt);};
   const card=root, host=doc.querySelector('#table');
-  const slash='/real table', above='Card text above', below='Card text below';
+  const slash='/real table';
+  const above=nested?Array.from({length:6},(_,i)=>'\t'.repeat(i)+'- Parent '+i).join('\n'):'Card text above';
+  const below=nested?['\t'.repeat(7)+'- Child after table','\t'.repeat(6)+'- Same-level bullet','\t- Outer bullet','- Top-level bullet'].join('\n'):'Card text below';
+  const target=nested?'\t'.repeat(6)+'- '+slash:slash;
   const supplied=['- Sample table','','### Sign test','','```realtable','id: rt-fixture-pasted-table','widths: 220, 220, 75, 135','heights: 0, 0, 0, 0','| (x − x̄) First deviation | (y − ȳ) Second deviation | Sign | Result |','| Above (+) | Above (+) | +ve | Together |','| Below (−) | Below (−) | +ve | Together |','| Above (+) | Below (−) | −ve | Opposite |','```'].join('\n');
-  const code=new window.CM.EditorView({doc:above+'\n'+(pasted?'':slash)+'\n'+below,parent:framed?doc.querySelector('#cmhost'):shell,root:doc});
+  const code=new window.CM.EditorView({doc:above+'\n'+(pasted?'':target)+'\n'+below,parent:framed?doc.querySelector('#cmhost'):shell,root:doc});
   const pos=(o)=>{const l=code.state.doc.lineAt(o);return {line:l.number-1,ch:o-l.from};};
   const off=(p)=>code.state.doc.line(p.line+1).from+p.ch;
-  const editor={getValue:()=>code.state.doc.toString(),getLine:l=>code.state.doc.line(l+1).text,getCursor:()=>pos(code.state.selection.main.head),setCursor:p=>code.dispatch({selection:{anchor:off(p)}}),replaceRange:(insert,a,b=a)=>code.dispatch({changes:{from:off(a),to:off(b),insert}})};
+  const editor={getValue:()=>code.state.doc.toString(),lastLine:()=>code.state.doc.lines-1,getLine:l=>code.state.doc.line(l+1).text,getCursor:()=>pos(code.state.selection.main.head),setCursor:p=>code.dispatch({selection:{anchor:off(p)}}),replaceRange:(insert,a,b=a)=>code.dispatch({changes:{from:off(a),to:off(b),insert}})};
   let nativeText='',savedText='',saves=0,lastWriteAt=0,notices=[],child;
   const node={id:'first',type:'text',isEditing:true,nodeEl:card,getData(){return {id:this.id,type:'text',text:nativeText,color:'4'};},setData(data){if(data.color!=='4')throw Error('lost card metadata');nativeText=data.text;},};
   if(framed){
@@ -58,7 +61,16 @@ function fixture({mode,source}) {
   const loaded={exports:{}};
   new Function('require','module',source)((key)=>key==='@codemirror/view'?window.CM:api,loaded);
   const plugin=new loaded.exports();
-  const bodyOf=(v)=>v.match(/\x60\x60\x60realtable\s*\n([\s\S]*?)\n\x60\x60\x60/)[1];
+  const bodyOf=(v)=>{
+    if(!nested) return v.match(/\x60\x60\x60realtable\s*\n([\s\S]*?)\n\x60\x60\x60/)[1];
+    const tokens=window.markdownit().parse(v,{});
+    const fences=tokens.filter(t=>t.type==='fence'&&t.info==='realtable');
+    if(fences.length!==1 || fences[0].level!==14 || tokens.some(t=>t.type==='code_block')) throw Error('Table did not render in the seventh list item');
+    for(const bullet of ['Child after table','Same-level bullet','Outer bullet','Top-level bullet']){
+      if(!tokens.some(t=>t.type==='inline'&&t.content===bullet)) throw Error('Table swallowed '+bullet);
+    }
+    return fences[0].content;
+  };
   const read=()=>node.isEditing?editor.getValue():nativeText;
   function render() {
     child?.onunload();host.replaceChildren();
@@ -72,7 +84,7 @@ function fixture({mode,source}) {
         editor.setCursor({line:1,ch:0});
         editor.replaceRange(supplied,{line:1,ch:0});
       } else {
-        code.focus();editor.setCursor({line:1,ch:slash.length});
+        code.focus();editor.setCursor({line:above.split('\n').length,ch:target.length});
         const info=plugin.suggest.onTrigger(editor.getCursor(),editor);
         if(!info)throw Error('slash suggestion did not trigger');
         plugin.suggest.context={...info,editor};plugin.suggest.selectSuggestion();
@@ -87,7 +99,7 @@ function fixture({mode,source}) {
       }
       render();
     },
-    read, saved:()=>savedText, saves:()=>saves, notices:()=>notices, render,
+    read, saved:()=>savedText, saves:()=>saves, notices:()=>notices, render, above, below,
     endEditing(){nativeText=editor.getValue();node.isEditing=false;code.destroy();canvas.requestSave();},
     externalEdit(){nativeText=nativeText.replace('first','EXTERNAL');},
     unload(){card.remove();child.onunload();},
@@ -101,13 +113,26 @@ function fixture({mode,source}) {
  const css=readFileSync(path.join(__dirname,'../styles.css'),'utf8');
  const cm=readFileSync(process.env.RT_CM_BUNDLE,'utf8');
  try{
-   for(const mode of (process.env.RT_MODES||'active-editor,native-unmapped,native-conflict,iframe-editor,iframe-preview').split(',')){
+   for(const mode of (process.env.RT_MODES||'active-editor,native-unmapped,native-conflict,iframe-editor,iframe-preview'+(process.env.RT_MD_BUNDLE?',iframe-nested':'')).split(',')){
      const p=await b.newPage({viewport:{width:760,height:680}});
      p.setDefaultTimeout(5000);
      const errors=[];p.on('pageerror',e=>errors.push(e.message));
      await p.setContent('<button id="out">Outside table</button><main id="canvas"><article class="canvas-node" id="card" data-node-id="first"><div id="source"></div><div id="table"></div></article><article id="neighbor" class="canvas-node" data-node-id="other"></article></main>');
      await p.addStyleTag({content:css});await p.addScriptTag({content:cm});
+     if(mode==='iframe-nested') await p.addScriptTag({path:process.env.RT_MD_BUNDLE});
      await p.evaluate(fixture,{mode,source});await p.evaluate(()=>rt.boot());
+     if(mode==='iframe-nested'){
+       const cell=p.frameLocator('#card-editor-frame').locator('.real-table-cell').first();
+       await cell.click();await p.keyboard.type('Nested edit');await p.locator('#out').click();
+       await p.waitForFunction(()=>rt.read().includes('| Nested edit |'));
+       await p.evaluate(()=>{rt.endEditing();rt.render();});
+       const {saved,above,below,notices}=await p.evaluate(()=>({saved:rt.saved(),above:rt.above,below:rt.below,notices:rt.notices()}));
+       assert(saved.startsWith(above+'\n'));assert(saved.endsWith('\n'+below));
+       assert.equal(await cell.textContent(),'Nested edit');
+       assert.deepEqual(notices,[]);assert.deepEqual(errors,[]);
+       console.log(mode+' passed slash insertion, Markdown list rendering, edit, click-outside, and reopen without changing surrounding bullets');
+       await p.close();continue;
+     }
      if(mode.startsWith('iframe-')){
        const cells=p.frameLocator('#card-editor-frame').locator('.real-table-cell');
        assert.equal(await cells.count(),16);

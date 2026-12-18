@@ -23,6 +23,8 @@ Requires Obsidian 1.5.0 or later.
 
 Type `/real table` in a note or an editable Canvas text card and select the suggestion, or run **Real Table: Insert table** from the command palette. To convert a Markdown table, place the cursor inside it and run **Real Table: Convert Markdown table at cursor**.
 
+To turn a nested bullet into a table, type `/real table` on that bullet. The table stays at that bullet's level; sibling bullets, child bullets, and the rest of the note or card are left alone. If the bullet already has text or a checkbox, it keeps it and the table appears underneath it in the same item. Both tabs and spaces are supported.
+
 | Shortcut | Action |
 | --- | --- |
 | Tab / Shift+Tab | Move between cells |

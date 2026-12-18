@@ -64,23 +64,40 @@ function serialize(m) {
 
 /* ---------- locating a block inside a note ---------- */
 
-// Group 1: everything before the fence (indentation, quote marks, a list marker).
-const OPEN = /^((?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?)(\x60{3,}|~{3,})(.*)$/;
+const OPEN = /^((?:[ \t]*>[ \t]?)*)([ \t]*)((?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?)(\x60{3,}|~{3,})(.*)$/;
+const LIST = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+|$)(.*)$/;
+
+function expandTabs(value) {
+  let expanded = '';
+  for (const ch of value) expanded += ch === '\t' ? ' '.repeat(4 - expanded.length % 4) : ch;
+  return expanded;
+}
+
+function continuation(quote, lead, marker) {
+  const prefix = quote + lead;
+  return prefix + ' '.repeat(expandTabs(prefix + marker).length - expandTabs(prefix).length);
+}
 
 function findBlocks(lines) {
   const blocks = [];
   for (let i = 0; i < lines.length; i++) {
     const open = lines[i].match(OPEN);
     if (!open) continue;
-    const [, prefix, fence, info] = open;
+    const [, quote, lead, marker, fence, info] = open;
+    const indent = continuation(quote, lead, marker);
+    // For a fence opening on a list item, the marker indentation is required.
+    // For a continuation fence, ordinary Markdown also tolerates up to three
+    // spaces of local indentation; generated blocks always use the exact prefix.
+    const q = expandTabs(quote);
+    const boundary = !marker && expandTabs(quote + lead).length - q.length < 4 ? q : expandTabs(indent);
     for (let j = i + 1; j < lines.length; j++) {
-      const t = lines[j].replace(/^[ \t>]*/, '').trimEnd();
+      const line = expandTabs(lines[j]);
+      if (line.trim() && !line.startsWith(boundary)) break;
+      const t = line.slice(boundary.length).replace(/^ {0,3}/, '').trimEnd();
       if (t.startsWith(fence) && t === fence[0].repeat(t.length)) {
         if (info.trim() !== LANG) { i = j; break; }
         const body = lines.slice(i + 1, j);
         const id = body.map((l) => l.match(/^[ \t>]*id:\s*(\S+)/)).find(Boolean);
-        // The list marker appears only once; later lines get spaces of the same width.
-        const indent = prefix.replace(/(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?$/, (s) => ' '.repeat(s.length));
         blocks.push({ start: i, end: j, indent, id: id ? id[1] : '' });
         i = j;
         break;
@@ -256,41 +273,52 @@ function canvasSourceEditor(target, preferred, widgetEl) {
 /* ---------- inserting ---------- */
 
 // Works out what to write when a table is inserted at (line, ch).
-function buildInsert(lineText, ch, model) {
+function buildInsert(lineText, ch, model, removeTo = ch, hasNextLine = false) {
   const typed = lineText.slice(0, ch);
-  const before = typed.trimEnd();
-  const after = lineText.slice(ch).trim();
-  const quote = (typed.match(/^(?:[ \t]*>[ ]?)*/) || [''])[0];
-  const rest = typed.slice(quote.length);
-  const list = rest.match(/^([ \t]*)((?:[-*+]|\d+[.)])(?:[ \t]+|$))(\[.\](?:[ \t]+|$))?(.*)$/);
+  const after = lineText.slice(removeTo);
+  const full = typed + after;
+  const quote = (full.match(/^(?:[ \t]*>[ \t]?)*/) || [''])[0];
+  const list = full.slice(quote.length).match(LIST);
   let head = [];
   let first;
   let indent;
+  let tail;
   if (list) {
-    const [, lead, rawMarker, task, typedText] = list;
-    const text = typedText.trim();
-    const marker = /\s$/.test(rawMarker) ? rawMarker : rawMarker + ' ';
-    if (!text && !task) {
-      first = quote + lead + marker;
-      indent = quote + lead + ' '.repeat(marker.length);
+    const [, lead, marker, padding, existing] = list;
+    const pad = padding || ' ';
+    indent = continuation(quote, lead, marker + pad);
+    if (!existing.trim()) {
+      // A bare list item owns the opening fence itself. Using a tab here can
+      // make a deep list's fence look like an indented code block instead.
+      const opening = quote + lead + marker + ' ';
+      first = opening;
+      indent = continuation(quote, lead, marker + ' ');
     } else {
-      head = [before];
-      indent = quote + lead + (lead.includes(' ') ? ' '.repeat(marker.length) : '\t');
+      // Keep the whole bullet text in place (including task markers and any
+      // text to the right of the cursor); the table is a block in that item.
+      head = [quote + lead + marker + pad + existing];
       first = indent;
     }
+    // Reuse the next line for the caret instead of inserting a blank line
+    // between sibling bullets. An extra blank would loosen the whole list.
+    tail = hasNextLine ? null : '';
   } else {
-    indent = quote + rest.match(/^[ \t]*/)[0];
-    if (rest.trim()) head = [before];
+    const typedQuote = (typed.match(/^(?:[ \t]*>[ \t]?)*/) || [''])[0];
+    const rest = typed.slice(typedQuote.length);
+    indent = typedQuote + rest.match(/^[ \t]*/)[0];
+    if (rest.trim()) head = [typed];
     first = indent;
+    tail = indent + after.trimStart();
   }
   const lines = [
     ...head,
     first + '```' + LANG,
     ...serialize(model).split('\n').map((l) => indent + l),
     indent + '```',
-    indent + after,
   ];
-  return { text: lines.join('\n'), cursorLine: lines.length - 1, cursorCh: indent.length };
+  const cursorLine = lines.length;
+  if (tail !== null) lines.push(tail);
+  return { text: lines.join('\n'), cursorLine, cursorCh: list ? 0 : indent.length };
 }
 
 /* ---------- the table on screen ---------- */
@@ -829,10 +857,8 @@ class SlashSuggest extends EditorSuggest {
 
   selectSuggestion() {
     const { editor, start, end } = this.context;
-    editor.replaceRange('', start, end);
-    editor.setCursor(start);
     this.close();
-    this.plugin.insertTable(editor);
+    this.plugin.insertTable(editor, undefined, { start, end });
   }
 }
 
@@ -894,8 +920,9 @@ module.exports = class RealTablePlugin extends Plugin {
     }
   }
 
-  insertTable(editor, rows) {
-    const cursor = editor.getCursor();
+  insertTable(editor, rows, trigger) {
+    const cursor = trigger?.start || editor.getCursor();
+    if (trigger && trigger.end.line !== cursor.line) return;
     let focus = typeof document === 'undefined' ? null : document.activeElement;
     try {
       for (let depth = 0; focus?.tagName === 'IFRAME' && focus.contentDocument?.activeElement && depth < 8; depth++) focus = focus.contentDocument.activeElement;
@@ -905,7 +932,7 @@ module.exports = class RealTablePlugin extends Plugin {
       if (card && !card.file) this.canvasEditors.set(card.node, editor);
     }
     const model = normalize({ id: newId(), widths: [], heights: [], rows: rows || [['', '', ''], ['', '', ''], ['', '', '']] }, this.settings.columnWidth);
-    const ins = buildInsert(editor.getLine(cursor.line), cursor.ch, model);
+    const ins = buildInsert(editor.getLine(cursor.line), cursor.ch, model, trigger?.end.ch, cursor.line < (editor.lastLine?.() ?? cursor.line));
     this.pendingFocus = { id: model.id, row: 0, col: 0, until: Date.now() + 2000 };
     editor.replaceRange(ins.text, { line: cursor.line, ch: 0 }, { line: cursor.line, ch: editor.getLine(cursor.line).length });
     editor.setCursor({ line: cursor.line + ins.cursorLine, ch: ins.cursorCh });

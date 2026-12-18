@@ -74,6 +74,70 @@ test('table fenced format preserves escaped pipes, line breaks and slashes', () 
   const input = { id: 'safe', rows: [['top | bottom', 'two\nlines', "\\n"]], widths: [180, 180, 180], heights: [0] };
   assert.equal(JSON.stringify(parse(serialize(input), 180)), JSON.stringify({ id: input.id, widths: input.widths, heights: input.heights, rows: input.rows }));
 });
+
+for (const unit of ['\t', '  ', '    ']) {
+  test('inserts one fenced table in a six-level list without rewriting either side: ' + JSON.stringify(unit), async () => {
+    const parents = Array.from({length: 6}, (_, i) => unit.repeat(i) + '- Level ' + i).join('\n');
+    const lead = unit.repeat(6);
+    const tail = [lead + unit + '- Existing child', lead + '- Following sibling', unit + '- Outer sibling', '- Root sibling', 'Next heading'].join('\n');
+    const typed = lead + '- /real table';
+    const model = { id: 'nested', widths: [180, 180], heights: [0, 0], rows: [['before', ''], ['', '']] };
+    const ins = Plugin.helpers.buildInsert(typed, typed.indexOf('/'), model, typed.length, true);
+    const note = parents + '\n' + ins.text + '\n' + tail;
+    const lines = note.split('\n');
+    const [block] = Plugin.helpers.findBlocks(lines);
+    assert.equal(block.start, 6);
+    assert.equal(lines[block.start], lead + '- `' + '``realtable');
+    assert.equal(block.indent, lead + '  ');
+    assert.equal(lines[block.end], lead + '  ```');
+    assert.equal(lines.slice(0, block.start).join('\n'), parents);
+    assert.equal(lines.slice(block.end + 1).join('\n'), tail);
+    assert.equal(ins.cursorLine + block.start, block.end + 1);
+    const { plugin, text, ctx } = setup(note);
+    const saved = serialize({ ...model, rows: [['after', ''], ['', '']] });
+    assert.equal(await plugin.write(ctx, {}, 'nested', serialize(model), saved), true);
+    assert.equal(text(), note.replace('| before |', '| after |'));
+  });
+}
+
+test('slash insertion is one edit, and preserves non-empty task bullet text on either side', async () => {
+  const lines = ['- Parent', '\t- [ ] Intro /real table details', '\t- Following'];
+  const model = new Plugin();
+  model.app = {};
+  let suggest;
+  await Object.assign(model, {
+    async loadData() { return {}; }, registerMarkdownCodeBlockProcessor() {},
+    registerEditorSuggest(value) { suggest = value; }, addSettingTab() {}, addCommand() {}, registerDomEvent() {},
+  }).onload();
+  suggest.close = () => {};
+  let count = 0;
+  const line = lines[1];
+  const editor = {
+    getLine: n => lines[n],
+    lastLine: () => lines.length - 1,
+    getCursor: () => ({ line: 1, ch: line.indexOf(' details') }),
+    replaceRange(value, from, to) {
+      count++;
+      assert.deepEqual({ ...from }, { line: 1, ch: 0 });
+      assert.deepEqual({ ...to }, { line: 1, ch: line.length });
+      lines.splice(1, 1, ...value.split('\n'));
+    },
+    setCursor() {},
+  };
+  suggest.context = { ...suggest.onTrigger(editor.getCursor(), editor), editor };
+  suggest.selectSuggestion();
+  assert.equal(count, 1);
+  assert.equal(lines[1], '\t- [ ] Intro  details');
+  assert.equal(lines[2], '\t  ```realtable');
+  assert.equal(lines.at(-1), '\t- Following');
+});
+
+test('a broken nested fence cannot use a later root fence as its closing line', () => {
+  const lines = ['- Parent', '  - ```realtable', '    id: bad', '  - Next', '```realtable', 'id: good', '```'];
+  const blocks = Plugin.helpers.findBlocks(lines);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].id, 'good');
+});
 test('registered widget assigns an ID and saves through the production flush path', async () => {
   const note = 'top\n' + open + '\n' + baseline + '\n' + end + '\nbottom';
   const { plugin, text, ctx } = setup(note, true);
