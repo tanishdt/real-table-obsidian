@@ -21,7 +21,7 @@ Requires Obsidian 1.5.0 or later.
 
 ## Usage
 
-Type `/real table` in a note and select the suggestion, or run **Real Table: Insert table** from the command palette. To convert a Markdown table, place the cursor inside it and run **Real Table: Convert Markdown table at cursor**.
+Type `/real table` in a note or an editable Canvas text card and select the suggestion, or run **Real Table: Insert table** from the command palette. To convert a Markdown table, place the cursor inside it and run **Real Table: Convert Markdown table at cursor**.
 
 | Shortcut | Action |
 | --- | --- |
@@ -36,9 +36,9 @@ Type `/real table` in a note and select the suggestion, or run **Real Table: Ins
 | Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y | Redo |
 | Escape or Ctrl/Cmd+Enter | Leave the table |
 
-Tables are stored in `realtable` code blocks in your Markdown notes. Keep a backup before converting large or important tables.
+Tables are stored in `realtable` code blocks in the owning Markdown note or Canvas text card. Cell edits autosave while you type, including a single character. Clicking outside the table flushes pending changes; you do not need a separate Save button. If Canvas is still editing the card, Real Table writes to its live editor rather than modifying the Canvas file behind it. Keep a backup before converting large or important tables.
 
-If Real Table can’t safely find the original block, it leaves the note unchanged and offers **Copy table Markdown**. Paste the copy into a separate note before closing the edited one. A failed save from an older plugin version is not recovered by updating.
+If Real Table can’t safely find the original block or detects conflicting changes, it leaves the source unchanged and offers **Copy table Markdown**. Paste the copy into a separate note before closing the edited one. A failed save from an older plugin version is not recovered by updating.
 
 ## Author
 

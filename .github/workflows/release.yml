@@ -12,7 +12,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Verify save regressions
         run: node --check main.js && node --test
       - name: Publish plugin files
@@ -27,4 +27,4 @@ jobs:
           gh release create "$version" main.js manifest.json styles.css \
             --target "$GITHUB_SHA" \
             --title "Real Table $version" \
-            --notes "Fix saves for manually entered tables, including in lists and quotes. Prevent overwrites when a table has changed elsewhere, and offer a copyable Markdown recovery block if saving fails."
+            --notes "Autosave now writes through the owning Canvas text card or its active editor. Typing saves without waiting for blur, and clicking outside flushes pending edits. Keeps recovery available if the source really changed."

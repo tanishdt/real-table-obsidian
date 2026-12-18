@@ -1,10 +1,12 @@
 'use strict';
 const { Plugin, PluginSettingTab, Setting, MarkdownView, MarkdownRenderer, MarkdownRenderChild, EditorSuggest, Menu, Notice } = require('obsidian');
 
+let findCodeMirror;
+try { findCodeMirror = require('@codemirror/view').EditorView?.findFromDOM; } catch {}
 const LANG = 'realtable';
 const MIN_W = 50;
 const MIN_H = 28;
-const SAVE_DELAY = 3000;
+const SAVE_DELAY = 180;
 const DEFAULTS = { columnWidth: 180 };
 
 /* ---------- table text format ---------- */
@@ -116,6 +118,95 @@ function locateForWrite(lines, originalId, baseline, replacement) {
   return saved && readBody(lines, saved) === bodyKey(replacement) ? null : undefined;
 }
 
+/* ---------- Canvas card sources ---------- */
+
+const encloses = (outer, inner) => !!(outer && inner && (outer === inner || outer.contains?.(inner)));
+const canvasCardOf = (el) => el?.closest?.('.canvas-node') || el?.closest?.('.canvas-node-container');
+const canvasLeaves = (app) => (app.workspace.getLeavesOfType('canvas') || []).filter((l) => l.view?.canvas);
+function nodeData(node) {
+  try { return node?.getData?.(); } catch { return null; }
+}
+function exactTable(raw, id, baseline) {
+  if (typeof raw !== 'string' || raw.length > 8_000_000) return false;
+  const lines = raw.split(/\r?\n/);
+  const blocks = findBlocks(lines).filter((b) => b.id === id);
+  return blocks.filter((b) => readBody(lines, b) === baseline).length === 1 && (!id || blocks.length === 1);
+}
+function resolveCanvas(app, el, path, id, baseline) {
+  const card = canvasCardOf(el);
+  if (!card) return null;
+  const candidates = canvasLeaves(app).filter(({ view }) => [view.containerEl, view.contentEl, view.canvas.wrapperEl, view.canvas.canvasEl].some((root) => encloses(root, card)));
+  if (candidates.length !== 1) return null;
+  const { view } = candidates[0], canvas = view.canvas;
+  if (!canvas.nodes?.values || canvas.readonly === true) return null;
+  if (path && /\.canvas$/i.test(path) && view.file?.path && view.file.path !== path) return null;
+  const nodes = [...new Set(canvas.nodes.values())];
+  const roots = (n) => [n.nodeEl, n.containerEl, n.contentEl, n.wrapperEl, n.content?.containerEl];
+  const local = nodes.filter((n) => roots(n).some((root) => root === card || (encloses(card, root) && encloses(root, el))));
+  const cardId = card.getAttribute?.('data-node-id') || card.getAttribute?.('data-id');
+  const byId = cardId ? nodes.filter((n) => String(n.id ?? nodeData(n)?.id) === cardId) : [];
+  if (local.length > 1 || byId.length > 1 || (local[0] && byId[0] && local[0] !== byId[0])) return null;
+  let node = local[0] || byId[0];
+  const embed = el.closest?.('.internal-embed,.markdown-embed');
+  const embedded = encloses(card, embed);
+  if (!node && !cardId && typeof canvas.nodeFromEl === 'function') {
+    let direct;
+    try { direct = canvas.nodeFromEl(el) || canvas.nodeFromEl(card); } catch {}
+    if (nodes.includes(direct) && (exactTable(nodeData(direct)?.text ?? direct.text, id, baseline) || (nodeData(direct)?.type || direct.type) === 'file')) node = direct;
+  }
+  const linkedEmbed = embedded && ((embed.getAttribute?.('src') || embed.getAttribute?.('data-href')) ||
+    encloses(card, embed.parentElement?.closest?.('.internal-embed,.markdown-embed')));
+  if (!node && !cardId && !linkedEmbed && !/\.md$/i.test(path || '')) {
+    const exact = nodes.filter((n) => {
+      const d = nodeData(n);
+      return (d?.type || n.type) === 'text' && !(d?.file || n.file) &&
+        !roots(n).map(canvasCardOf).filter(Boolean).some((root) => root !== card) &&
+        exactTable(d?.text ?? n.text, id, baseline);
+    });
+    if (exact.length === 1) node = exact[0];
+  }
+  if (!node) return null;
+  const data = nodeData(node);
+  if (data?.type && node.type && data.type !== node.type) return null;
+  const type = data?.type || node.type, nodeFile = typeof node.file === 'string' ? node.file : node.file?.path;
+  if (data?.file && nodeFile && data.file !== nodeFile) return null;
+  const file = data?.file || nodeFile;
+  if (file && (!type || type === 'file')) {
+    if ((path && path !== file && path !== view.file?.path) ||
+        (embedded && encloses(card, embed.parentElement?.closest?.('.internal-embed,.markdown-embed')))) return null;
+    return { view, canvas, card, node, file };
+  }
+  if (file || (type && type !== 'text') || /\.md$/i.test(path || '')) return null;
+  if (embedded && (linkedEmbed || !exactTable(data?.text ?? node.text, id, baseline))) return null;
+  return { view, canvas, card, node };
+}
+function stillOwnsCanvas(app, target) {
+  return target.canvas.readonly !== true &&
+    canvasLeaves(app).some(({ view }) => view === target.view && view.canvas === target.canvas) &&
+    [...(target.canvas.nodes?.values?.() || [])].includes(target.node);
+}
+function canvasSourceEditor(target, preferred) {
+  if (target.node.isEditing === false) return null;
+  const root = target.card;
+  const els = [...(root?.querySelectorAll?.('.cm-editor') || [])].filter((el) => canvasCardOf(el) === root &&
+    !encloses(root, el.closest?.('.internal-embed,.markdown-embed')));
+  const views = [...new Set(els.map((el) => {
+    const content = el.querySelector('.cm-content');
+    return findCodeMirror?.(el) || content?.cmTile?.root?.view || el.cmTile?.root?.view || content?.cmView?.view || el.cmView?.view;
+  }).filter((v) => v?.state?.doc && typeof v.dispatch === 'function' && encloses(root, v.dom)))];
+  if (views.length === 1) {
+    const view = views[0];
+    return {
+      read: () => view.state.doc.toString(),
+      replace(from, to, insert) { view.dispatch({ changes: { from: view.state.doc.line(from + 1).from, to: view.state.doc.line(to + 1).from, insert } }); },
+    };
+  }
+  if (views.length === 0 && els.length === 1 && preferred?.getValue && preferred?.replaceRange && target.node.isEditing !== false) {
+    return { read: () => preferred.getValue(), replace: (from, to, body) => preferred.replaceRange(body, { line: from, ch: 0 }, { line: to, ch: 0 }) };
+  }
+  return null;
+}
+
 /* ---------- inserting ---------- */
 
 // Works out what to write when a table is inserted at (line, ch).
@@ -171,6 +262,10 @@ class RealTable extends MarkdownRenderChild {
     this.dirty = false;
     if (!this.model.id) this.model.id = newId();
     this.timer = null;
+    this.timerDue = Infinity;
+    this.owner = null;
+    this.inCanvas = /\.canvas$/i.test(ctx.sourcePath || '');
+    this.composing = false;
     this.cells = [];
   }
 
@@ -182,14 +277,23 @@ class RealTable extends MarkdownRenderChild {
       this.registerDomEvent(el, type, (e) => e.stopPropagation());
     }
     this.registerDomEvent(el, 'focusout', (e) => {
-      if (!el.contains(e.relatedTarget)) this.scheduleSave(100);
+      if (!el.contains(e.relatedTarget)) {
+        this.composing = false;
+        this.scheduleSave(0);
+      }
     });
+    this.inCanvas ||= Boolean(canvasCardOf(el));
+    this.owner = resolveCanvas(this.plugin.app, el, this.ctx.sourcePath, this.originalId, this.baseline);
     this.plugin.tables.add(this);
     this.render();
+    const prior = this.owner && this.originalId && this.plugin.canvasRecovery?.get(this.owner.node)?.get(this.originalId);
+    if (prior) this.showRecovery(prior);
     const want = this.plugin.pendingFocus;
     if (want && want.id === this.model.id && Date.now() < want.until) {
       window.setTimeout(() => {
-        if (!el.isConnected) return;
+        const active = el.ownerDocument?.activeElement;
+        if (!el.isConnected || this.plugin.pendingFocus !== want ||
+            (active && active !== el.ownerDocument?.body && !el.contains(active) && active.isConnected)) return;
         this.focusCell(want.row, want.col, want.caret);
         this.plugin.pendingFocus = null;
       }, 30);
@@ -197,6 +301,12 @@ class RealTable extends MarkdownRenderChild {
   }
 
   onunload() {
+    if (this.composing) {
+      this.composing = false;
+      for (const [row, cells] of this.cells.entries()) for (const [col, cell] of cells.entries()) {
+        if (cell.dataset.editing === '1') { this.model.rows[row][col] = this.readCell(cell); this.dirty = true; }
+      }
+    }
     this.flush();
     this.plugin.tables.delete(this);
   }
@@ -241,8 +351,14 @@ class RealTable extends MarkdownRenderChild {
       this.typed = false;
     });
     cell.addEventListener('blur', () => {
+      if (this.composing) { this.composing = false; this.model.rows[r][c] = this.readCell(cell); this.changed(0); }
       delete cell.dataset.editing;
       this.showRendered(cell, r, c);
+    });
+    cell.addEventListener('compositionstart', () => { this.composing = true; });
+    cell.addEventListener('compositionend', () => {
+      this.composing = false;
+      if (cell.dataset.editing === '1') { this.model.rows[r][c] = this.readCell(cell); this.changed(0); }
     });
     cell.addEventListener('input', () => {
       if (!this.typed) this.remember();
@@ -455,16 +571,16 @@ class RealTable extends MarkdownRenderChild {
     return '```' + LANG + '\n' + serialize(this.model) + '\n```';
   }
 
-  showRecovery() {
+  showRecovery(draft) {
     const prior = this.containerEl.querySelector('.real-table-recovery textarea');
-    if (prior) { prior.value = this.tableMarkdown(); return; }
+    if (prior) { prior.value = draft || this.tableMarkdown(); return; }
     const box = this.containerEl.createDiv({ cls: 'real-table-recovery' });
     box.createEl('p', { text: 'Table edits aren’t saved. Copy the table into a separate note before closing this one.' });
     const copy = box.createEl('button', { text: 'Copy table Markdown', attr: { type: 'button' } });
     const fallback = box.createEl('textarea', { attr: { readonly: '', 'aria-label': 'Unsaved table Markdown', rows: '5' } });
-    fallback.value = this.tableMarkdown();
+    fallback.value = draft || this.tableMarkdown();
     copy.addEventListener('click', async () => {
-      fallback.value = this.tableMarkdown();
+      if (!draft) fallback.value = this.tableMarkdown();
       try {
         await navigator.clipboard.writeText(fallback.value);
         new Notice('Real Table: table Markdown copied.');
@@ -553,28 +669,41 @@ class RealTable extends MarkdownRenderChild {
 
   changed(delay) {
     this.dirty = true;
+    if (!this.owner && canvasCardOf(this.containerEl)) {
+      this.inCanvas = true;
+      this.owner = resolveCanvas(this.plugin.app, this.containerEl, this.ctx.sourcePath, this.originalId, this.baseline);
+    }
     const recovery = this.saveError && this.containerEl.querySelector('.real-table-recovery textarea');
     if (recovery) recovery.value = this.tableMarkdown();
     this.scheduleSave(delay);
   }
 
   scheduleSave(delay) {
+    const due = Date.now() + delay;
+    if (!this.dirty || this.composing || (this.timer != null && this.timerDue <= due)) return;
     window.clearTimeout(this.timer);
-    this.timer = window.setTimeout(() => this.flush(), delay);
+    this.timerDue = due;
+    this.timer = window.setTimeout(() => {
+      this.timer = null; this.timerDue = Infinity;
+      void this.flush();
+    }, delay);
   }
 
   async flush() {
-    if (this.saving) {
-      const ok = await this.saving;
-      return ok && this.dirty ? this.flush() : ok;
-    }
-    this.saving = this.saveNow();
-    try { return await this.saving; }
-    finally { this.saving = null; }
+    if (this.composing) return true;
+    if (this.saving) return this.saving;
+    const run = Promise.resolve().then(async () => {
+      while (this.dirty && !this.composing) if (!await this.saveNow()) return false;
+      return true;
+    });
+    this.saving = run;
+    try { return await run; }
+    finally { if (this.saving === run) this.saving = null; }
   }
 
   async saveNow() {
     window.clearTimeout(this.timer);
+    this.timer = null; this.timerDue = Infinity;
     // Only real edits are written, so a hand-edited block is never overwritten.
     if (!this.dirty) return true;
     this.dirty = false;
@@ -582,15 +711,16 @@ class RealTable extends MarkdownRenderChild {
     // Saving redraws the block, so note where the cursor is to put it back.
     const at = this.containerEl.isConnected ? this.position() : null;
     if (at) {
-      this.plugin.pendingFocus = { id: this.model.id, row: at.r, col: at.c, caret: this.getCaret(this.cells[at.r][at.c]), until: Date.now() + 2000 };
+      this.plugin.pendingFocus = { id: this.model.id, row: at.r, col: at.c, caret: this.getCaret(this.cells[at.r][at.c]), host: this.containerEl, until: Date.now() + 2000 };
     }
     let ok = false;
     try {
-      ok = await this.plugin.write(this.ctx, this.containerEl, this.originalId, this.baseline, text);
+      ok = await this.plugin.write(this.ctx, this.containerEl, this.originalId, this.baseline, text, this);
     } catch (error) {
       console.error('Real Table save failed:', error);
     }
     if (ok) {
+      if (this.owner && this.originalId) this.plugin.canvasRecovery?.get(this.owner.node)?.delete(this.originalId);
       this.originalId = this.model.id;
       this.baseline = bodyKey(text);
       this.saveError = false;
@@ -600,6 +730,11 @@ class RealTable extends MarkdownRenderChild {
       if (this.plugin.pendingFocus?.id === this.model.id) this.plugin.pendingFocus = null;
       if (!this.saveError) new Notice('Real Table: edits are not saved. Copy them before closing or reloading this note.');
       this.saveError = true;
+      if (this.owner && this.originalId && this.plugin.canvasRecovery) {
+        const drafts = this.plugin.canvasRecovery.get(this.owner.node) || new Map();
+        drafts.set(this.originalId, this.tableMarkdown());
+        this.plugin.canvasRecovery.set(this.owner.node, drafts);
+      }
       if (this.containerEl.isConnected) this.showRecovery();
     }
     return ok;
@@ -683,6 +818,8 @@ module.exports = class RealTablePlugin extends Plugin {
     this.tables = new Set();
     this.history = new Map();
     this.pendingFocus = null;
+    this.canvasEditors = new WeakMap();
+    this.canvasRecovery = new WeakMap();
 
     this.registerMarkdownCodeBlockProcessor(LANG, (source, el, ctx) => {
       ctx.addChild(new RealTable(this, el, source, ctx));
@@ -702,10 +839,20 @@ module.exports = class RealTablePlugin extends Plugin {
     });
 
     this.registerDomEvent(window, 'blur', () => this.tables.forEach((t) => t.flush()));
+    if (typeof document !== 'undefined') {
+      this.registerDomEvent(document, 'pointerdown', (e) => {
+        if (this.pendingFocus?.host && !encloses(this.pendingFocus.host, e.target)) this.pendingFocus = null;
+      }, true);
+    }
   }
 
   insertTable(editor, rows) {
     const cursor = editor.getCursor();
+    const focus = typeof document === 'undefined' ? null : document.activeElement;
+    if (canvasCardOf(focus)) {
+      const card = resolveCanvas(this.app, focus, '', '', '');
+      if (card && !card.file) this.canvasEditors.set(card.node, editor);
+    }
     const model = normalize({ id: newId(), widths: [], heights: [], rows: rows || [['', '', ''], ['', '', ''], ['', '', '']] }, this.settings.columnWidth);
     const ins = buildInsert(editor.getLine(cursor.line), cursor.ch, model);
     this.pendingFocus = { id: model.id, row: 0, col: 0, until: Date.now() + 2000 };
@@ -732,8 +879,43 @@ module.exports = class RealTablePlugin extends Plugin {
     this.insertTable(editor, rows);
   }
 
-  async write(ctx, el, originalId, baseline, text) {
-    const path = ctx.sourcePath;
+  async write(ctx, el, originalId, baseline, text, widget) {
+    let path = ctx.sourcePath;
+    const card = canvasCardOf(el);
+    const resolved = resolveCanvas(this.app, el, path, originalId, baseline);
+    const previous = widget?.owner;
+    if (previous && resolved && (previous.view !== resolved.view || previous.node !== resolved.node || previous.file !== resolved.file)) return false;
+    const target = resolved || (previous && !el.isConnected && stillOwnsCanvas(this.app, previous) ? previous : null);
+    if (target && widget) widget.owner = target;
+    if (target && !target.file) {
+      if (!stillOwnsCanvas(this.app, target)) return false;
+      const { node, canvas } = target;
+      const live = canvasSourceEditor(target, this.canvasEditors?.get(node));
+      if (live || node.isEditing === true || (node.isEditing !== false && [...(target.card?.querySelectorAll?.('.cm-editor') || [])].some((el) => canvasCardOf(el) === target.card && !encloses(target.card, el.closest?.('.internal-embed,.markdown-embed'))))) {
+        if (!live) return false;
+        const lines = live.read().split('\n');
+        const block = locateForWrite(lines, originalId, baseline, text);
+        if (block === undefined) return false;
+        if (block) live.replace(block.start + 1, block.end, text.split('\n').map((line) => block.indent + line).join('\n') + '\n');
+        return true;
+      }
+      const data = nodeData(node), raw = data?.text ?? node.text;
+      if (typeof raw !== 'string' || typeof canvas.requestSave !== 'function') return false;
+      const lines = raw.split(/\r?\n/);
+      const block = locateForWrite(lines, originalId, baseline, text);
+      if (block === undefined) return false;
+      if (block === null) return true;
+      lines.splice(block.start + 1, block.end - block.start - 1, ...text.split('\n').map((line) => block.indent + line));
+      const next = lines.join(raw.includes('\r\n') ? '\r\n' : '\n');
+      if (typeof node.setText === 'function') node.setText(next);
+      else if (data?.type === 'text' && typeof node.setData === 'function') node.setData({ ...data, text: next });
+      else return false;
+      if ((nodeData(node)?.text ?? node.text) !== next) return false;
+      await canvas.requestSave();
+      return true;
+    }
+    if (target?.file) path = target.file;
+    else if (card || widget?.inCanvas || !path || /\.canvas$/i.test(path)) return false;
     const views = this.app.workspace.getLeavesOfType('markdown')
       .map((leaf) => leaf.view)
       .filter((view) => view.file?.path === path && view.getMode() === 'source');
@@ -741,6 +923,7 @@ module.exports = class RealTablePlugin extends Plugin {
     const active = this.app.workspace.getActiveViewOfType(MarkdownView);
     // Use live editor content for source mode (also when a synced editor has
     // unsaved changes). Don't overwrite the vault behind an open editor.
+    if (!owning && views.length > 1) return false;
     const view = owning ?? (views.includes(active) ? active : views[0]);
     if (view) {
       const editor = view.editor;
@@ -753,7 +936,7 @@ module.exports = class RealTablePlugin extends Plugin {
       return true;
     }
     const file = this.app.vault.getAbstractFileByPath(path);
-    if (!file) return false;
+    if (!file || (file.extension && file.extension !== 'md')) return false;
     let found = false;
     await this.app.vault.process(file, (data) => {
       const lines = data.split(/\r?\n/);
@@ -768,4 +951,4 @@ module.exports = class RealTablePlugin extends Plugin {
   }
 };
 
-module.exports.helpers = { parse, serialize, findBlocks, buildInsert };
+module.exports.helpers = { parse, serialize, findBlocks, buildInsert, resolveCanvas };

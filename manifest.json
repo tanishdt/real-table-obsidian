@@ -1,7 +1,7 @@
 {
   "id": "real-table",
   "name": "Real Table",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "minAppVersion": "1.5.0",
   "description": "Free-size tables: drag columns and rows to any size, use them inside bullet points, and add rows and columns from the keyboard.",
   "author": "tanishdt",
