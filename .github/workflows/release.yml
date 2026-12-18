@@ -27,4 +27,4 @@ jobs:
           gh release create "$version" main.js manifest.json styles.css \
             --target "$GITHUB_SHA" \
             --title "Real Table $version" \
-            --notes "Keep the caret in the same table cell when Canvas redraws it during autosave. Apply nested insertion and its final cursor position together so the editor does not briefly enter the table's source fence."
+            --notes "Canvas now uses a stable cell editor that stays focused when the card redraws or switches out of its Markdown editing mode during autosave. Supports multiline cell editing and preserves surrounding bullets."

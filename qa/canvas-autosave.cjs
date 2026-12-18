@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 function fixture({mode,source,css}) {
-  const restore=mode==='iframe-focus-refresh';
+  const exits=mode==='iframe-focus-exit';
+  const restore=mode==='iframe-focus-refresh'||exits;
   const nested=mode==='iframe-nested'||restore, framed=mode.startsWith('iframe-'), pasted=framed&&!nested;
   const root=document.querySelector('#card');
   const shell=root.querySelector('#source');
@@ -57,7 +58,7 @@ function fixture({mode,source,css}) {
     }
   }};
   let nativeText='',savedText='',saves=0,lastWriteAt=0,notices=[],child;
-  const node={id:'first',type:'text',isEditing:true,nodeEl:card,getData(){return {id:this.id,type:'text',text:nativeText,color:'4'};},setData(data){if(data.color!=='4')throw Error('lost card metadata');nativeText=data.text;},};
+  const node={id:'first',type:'text',isEditing:true,nodeEl:card,getData(){return {id:this.id,type:'text',text:nativeText,color:'4'};},setData(data){if(data.color!=='4')throw Error('lost card metadata');nativeText=data.text;if(exits)render();},};
   if(framed){
     node.contentEl=shell; node.child={node,containerEl:shell,getMode:()=>node.isEditing?'source':'preview',get editor(){return node.isEditing?editor:null;}};
   }
@@ -122,6 +123,8 @@ function fixture({mode,source,css}) {
       render();
     },
     read, saved:()=>savedText, saves:()=>saves, notices:()=>notices, render, above, below,
+    hostExit(){if(exits&&node.isEditing){rt.endEditing();render();}},
+    isEditing:()=>node.isEditing,
     endEditing(){nativeText=editor.getValue();node.isEditing=false;code.destroy();canvas.requestSave();},
     externalEdit(){nativeText=nativeText.replace('first','EXTERNAL');},
     unload(){card.remove();child.onunload();},
@@ -135,25 +138,29 @@ function fixture({mode,source,css}) {
  const css=readFileSync(path.join(__dirname,'../styles.css'),'utf8');
  const cm=readFileSync(process.env.RT_CM_BUNDLE,'utf8');
  try{
-   for(const mode of (process.env.RT_MODES||'active-editor,native-unmapped,native-conflict,iframe-editor,iframe-preview'+(process.env.RT_MD_BUNDLE?',iframe-nested,iframe-focus-refresh':'')).split(',')){
+   for(const mode of (process.env.RT_MODES||'active-editor,native-unmapped,native-conflict,iframe-editor,iframe-preview'+(process.env.RT_MD_BUNDLE?',iframe-nested,iframe-focus-refresh,iframe-focus-exit':'')).split(',')){
      const p=await b.newPage({viewport:{width:760,height:680}});
      p.setDefaultTimeout(5000);
      const errors=[];p.on('pageerror',e=>errors.push(e.message));
      await p.setContent('<button id="out">Outside table</button><main id="canvas"><article class="canvas-node" id="card" data-node-id="first"><div id="source"></div><div id="table"></div></article><article id="neighbor" class="canvas-node" data-node-id="other"></article></main>');
      await p.addStyleTag({content:css});await p.addScriptTag({content:cm});
-     if(mode==='iframe-nested'||mode==='iframe-focus-refresh') await p.addScriptTag({path:process.env.RT_MD_BUNDLE});
+     if(['iframe-nested','iframe-focus-refresh','iframe-focus-exit'].includes(mode)) await p.addScriptTag({path:process.env.RT_MD_BUNDLE});
      await p.evaluate(fixture,{mode,source,css});await p.evaluate(()=>rt.boot());
-     if(mode==='iframe-focus-refresh'){
+     if(mode==='iframe-focus-refresh'||mode==='iframe-focus-exit'){
        const cell=p.frameLocator('#card-editor-frame').locator('.real-table-cell').first();
+       const overlay=p.locator('.real-table-canvas-input');
+       if(await overlay.count()) await p.keyboard.press('Escape');
        await cell.click();await p.keyboard.type('a');
+       const firstInput=await overlay.elementHandle();
+       await p.evaluate(()=>rt.hostExit());
        await p.waitForFunction(()=>rt.read().includes('| a |'));
-       await p.waitForFunction(()=>document.querySelector('iframe').contentDocument.activeElement.matches('.real-table-cell'),null,{timeout:1200});
+       assert(await firstInput.evaluate(el=>el===document.activeElement),'same editor stays focused after host refresh');
        await p.keyboard.type('bc');await p.keyboard.press('Shift+Enter');await p.keyboard.type('new line');
        await p.waitForFunction(()=>rt.read().includes('abc\\nnew line')).catch(async error=> {
          console.log(await p.evaluate(()=>({source:rt.read(),cell:document.querySelector('iframe').contentDocument.activeElement.outerHTML.slice(0,700)})));
          throw error;
        });
-       await p.waitForFunction(()=>document.querySelector('iframe').contentDocument.activeElement.matches('.real-table-cell'),null,{timeout:1200});
+       assert(await firstInput.evaluate(el=>el===document.activeElement),'same editor stays focused after multiline save');
        await p.keyboard.type('!');
        await p.locator('#out').click();
        await p.waitForFunction(()=>rt.read().includes('abc\\nnew line!')).catch(async error=> {
@@ -161,7 +168,7 @@ function fixture({mode,source,css}) {
          throw error;
        });
        assert(await p.locator('#out').evaluate(el=>el===document.activeElement),'autosave must not steal focus after clicking out');
-       await p.evaluate(()=>{rt.endEditing();rt.render();});
+       await p.evaluate(()=>{if(rt.isEditing())rt.endEditing();rt.render();});
        assert.equal(await cell.innerText(),'abc\nnew line!');
        const {saved,above,below,notices}=await p.evaluate(()=>({saved:rt.saved(),above:rt.above,below:rt.below,notices:rt.notices()}));
        assert(saved.startsWith(above+'\n'));assert(saved.endsWith('\n'+below));
@@ -171,6 +178,7 @@ function fixture({mode,source,css}) {
      }
      if(mode==='iframe-nested'){
        const cell=p.frameLocator('#card-editor-frame').locator('.real-table-cell').first();
+       if(await p.locator('.real-table-canvas-input').count()) await p.keyboard.press('Escape');
        await cell.click();await p.keyboard.type('Nested edit');await p.locator('#out').click();
        await p.waitForFunction(()=>rt.read().includes('| Nested edit |'));
        await p.evaluate(()=>{rt.endEditing();rt.render();});
@@ -205,9 +213,10 @@ function fixture({mode,source,css}) {
        await p.close();continue;
      }
      const cells=p.locator('.real-table-cell');
+     if(await p.locator('.real-table-canvas-input').count()) await p.keyboard.press('Escape');
      await cells.nth(0).click();await p.keyboard.type('first');
      await p.waitForFunction(()=>rt.read().includes('| first |'));
-     assert(await cells.nth(0).evaluate(el=>el===document.activeElement),'auto save should not require leaving the cell');
+     assert(await p.locator('.real-table-canvas-input').evaluate(el=>el===document.activeElement),'auto save should not require leaving the cell');
      // Immediately leave after the only character typed in this cell.
      await cells.nth(1).click();await p.keyboard.type('Z');await p.locator('#out').click();
      await p.waitForFunction(()=>rt.read().includes('| first | Z |'));

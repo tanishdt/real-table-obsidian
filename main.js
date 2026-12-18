@@ -169,6 +169,23 @@ function focusedWithin(doc, scope) {
   }
   return outer?.hasFocus?.() ?? true;
 }
+function topDocument(doc) {
+  for (let frame = frameHost(doc?.documentElement), depth = 0; frame && depth < 8; frame = frameHost(frame), depth++) doc = frame.ownerDocument;
+  return doc;
+}
+function outerRect(el, doc) {
+  let { left, top, width, height } = el.getBoundingClientRect();
+  let at = el;
+  for (let frame = frameHost(at), depth = 0; frame && depth < 8 && at.ownerDocument !== doc; frame = frameHost(at), depth++) {
+    const rect = frame.getBoundingClientRect();
+    const sx = rect.width / (frame.offsetWidth || rect.width || 1);
+    const sy = rect.height / (frame.offsetHeight || rect.height || 1);
+    left = rect.left + sx * (frame.clientLeft + left);
+    top = rect.top + sy * (frame.clientTop + top);
+    width *= sx; height *= sy; at = frame;
+  }
+  return { left, top, width, height };
+}
 const EMBED = '.internal-embed,.markdown-embed';
 const canvasLeaves = (app) => (app.workspace.getLeavesOfType('canvas') || []).filter((l) => l.view?.canvas);
 function nodeData(node) {
@@ -372,12 +389,25 @@ class RealTable extends MarkdownRenderChild {
     this.owner = resolveCanvas(this.plugin.app, el, this.ctx.sourcePath, this.originalId, this.baseline);
     this.plugin.tables.add(this);
     this.render();
+    const edit = this.plugin.canvasCell;
+    if (edit && edit.id === this.model.id &&
+        (edit.card === canvasCardOf(el) || (edit.widget.owner?.node && edit.widget.owner.node === this.owner?.node)) &&
+        (edit.widget.pendingBody === this.baseline || edit.widget.baseline === this.baseline) &&
+        this.cells[edit.row]?.[edit.col]) {
+      // The card re-rendered the table. Keep the same textarea, its DOM focus,
+      // and any newer text entered while the captured source was saving.
+      if (edit.widget.composing) this.composing = true;
+      if (edit.widget.dirty) this.dirty = true;
+      edit.widget = this;
+      this.model.rows[edit.row][edit.col] = edit.input.value;
+      if (this.dirty && !this.composing) this.scheduleSave(SAVE_DELAY);
+    }
     this.registerDomEvent(el.ownerDocument, 'pointerdown', () => {
       this.plugin.pendingFocus = null;
     }, true);
     const prior = this.owner && this.originalId && this.plugin.canvasRecovery?.get(this.owner.node)?.get(this.originalId);
     if (prior) this.showRecovery(prior);
-    const want = this.plugin.pendingFocus;
+    const want = this.plugin.canvasCell ? null : this.plugin.pendingFocus;
     const scope = editorScopeOf(el);
     const sameCanvasNode = want?.owner && this.owner?.node === want.owner.node && this.owner?.canvas === want.owner.canvas;
     if (want && want.id === this.model.id && (want.scope === scope || sameCanvasNode) &&
@@ -438,17 +468,33 @@ class RealTable extends MarkdownRenderChild {
   makeCell(tr, r, c) {
     const td = tr.createEl(r === 0 ? 'th' : 'td');
     const cell = td.createDiv({ cls: 'real-table-cell' });
-    cell.setAttribute('contenteditable', 'true');
+    if (!this.inCanvas) cell.setAttribute('contenteditable', 'true');
     cell.setAttribute('tabindex', '0');
     this.showRendered(cell, r, c);
+    if (this.inCanvas) {
+      cell.addEventListener('pointerdown', (e) => {
+        if (e.button || e.target.closest('a')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.openCanvasCell(r, c);
+      });
+      cell.addEventListener('focus', () => {
+        if (!cell.querySelector('a')) this.openCanvasCell(r, c);
+      });
+      cell.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); this.openCanvasCell(r, c); }
+      });
+    }
 
     cell.addEventListener('focus', () => {
+      if (this.inCanvas) return;
       cell.dataset.editing = '1';
       cell.textContent = this.model.rows[r][c];
       this.setCaret(cell, cell.textContent.length);
       this.typed = false;
     });
     cell.addEventListener('blur', () => {
+      if (this.inCanvas) return;
       if (this.composing) { this.composing = false; this.model.rows[r][c] = this.readCell(cell); this.changed(0); }
       delete cell.dataset.editing;
       this.showRendered(cell, r, c);
@@ -468,7 +514,7 @@ class RealTable extends MarkdownRenderChild {
       e.preventDefault();
       this.insertText(cell, e.clipboardData.getData('text/plain').replace(/\r/g, ''));
     });
-    cell.addEventListener('keydown', (e) => this.onKey(e, r, c));
+    cell.addEventListener('keydown', (e) => { if (!this.inCanvas) this.onKey(e, r, c); });
     cell.addEventListener('click', (e) => {
       const link = e.target.closest('a');
       if (!link) return;
@@ -486,6 +532,91 @@ class RealTable extends MarkdownRenderChild {
     this.addHandle(td, 'real-table-col-handle', 'x', c);
     this.addHandle(td, 'real-table-row-handle', 'y', r);
     return cell;
+  }
+
+  openCanvasCell(row, col, caret) {
+    const cell = this.cells[row]?.[col];
+    if (!cell?.isConnected) return;
+    const previous = this.plugin.canvasCell;
+    if (previous?.widget === this && previous.row === row && previous.col === col) {
+      previous.input.focus({ preventScroll: true });
+      return;
+    }
+    previous?.finish();
+    this.plugin.pendingFocus = null;
+    const doc = topDocument(cell.ownerDocument), win = doc.defaultView;
+    const input = doc.createElement('textarea');
+    const session = { id: this.model.id, widget: this, card: canvasCardOf(cell), input, row, col, typed: false };
+    input.className = 'real-table-canvas-input';
+    input.setAttribute('aria-label', `Real Table row ${row + 1}, column ${col + 1}`);
+    input.value = this.model.rows[row][col];
+    const start = caret ?? input.value.length;
+    this.plugin.canvasCell = session;
+    const update = () => {
+      const target = session.widget;
+      if (!target.model.rows[row] || target.model.rows[row][col] === input.value) return;
+      if (!session.typed) target.remember();
+      session.typed = true;
+      target.model.rows[row][col] = input.value;
+      target.changed(SAVE_DELAY);
+    };
+    let frame, missingAt = 0, lastLayout, lastCell;
+    session.finish = () => {
+      if (this.plugin.canvasCell !== session) return;
+      this.plugin.canvasCell = null;
+      win.cancelAnimationFrame(frame);
+      session.widget.composing = false;
+      update();
+      input.remove();
+      session.widget.scheduleSave(0);
+      const display = session.widget.cells[row]?.[col];
+      if (display?.isConnected) session.widget.showRendered(display, row, col);
+    };
+    const place = () => {
+      const display = session.widget.cells[row]?.[col];
+      if (display?.isConnected) {
+        missingAt = 0;
+        const { left, top, width, height } = outerRect(display, doc);
+        const layout = [left, top, width, height, win.innerHeight, input.value];
+        if (lastCell !== display || layout.some((v, i) => v !== lastLayout?.[i])) {
+          const style = display.ownerDocument.defaultView.getComputedStyle(display);
+          Object.assign(input.style, { left: left + 'px', top: top + 'px', width: Math.max(width, 48) + 'px',
+            minHeight: Math.max(height, 26) + 'px', fontFamily: style.fontFamily, fontSize: style.fontSize, height: 'auto' });
+          const maxHeight = Math.max(32, Math.min(220, win.innerHeight - top - 4));
+          input.style.height = Math.min(maxHeight, Math.max(height, 26, input.scrollHeight + 2)) + 'px';
+          lastLayout = layout;
+          lastCell = display;
+        }
+      } else {
+        missingAt ||= Date.now();
+        if (Date.now() - missingAt > 1000) { session.finish(); return; }
+      }
+      frame = win.requestAnimationFrame(place);
+    };
+    input.addEventListener('input', update);
+    input.addEventListener('blur', session.finish);
+    input.addEventListener('compositionstart', () => { session.widget.composing = true; });
+    input.addEventListener('compositionend', () => { session.widget.composing = false; update(); session.widget.scheduleSave(0); });
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.isComposing) return;
+      if (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) {
+        e.preventDefault();
+        session.finish();
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey) ||
+          (e.altKey && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Backspace'].includes(e.key))) {
+        session.widget.onKey(e, row, col);
+      }
+    });
+    for (const event of ['pointerdown', 'mousedown', 'click', 'beforeinput', 'input', 'keyup', 'keypress', 'paste', 'copy', 'cut']) {
+      input.addEventListener(event, (e) => e.stopPropagation());
+    }
+    doc.body.append(input);
+    place();
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(start, start);
   }
 
   showRendered(cell, r, c) {
@@ -544,6 +675,10 @@ class RealTable extends MarkdownRenderChild {
   focusCell(r, c, caret) {
     const row = this.cells[Math.max(0, Math.min(r, this.cells.length - 1))];
     const cell = row[Math.max(0, Math.min(c, row.length - 1))];
+    if (this.inCanvas) {
+      this.openCanvasCell(this.cells.indexOf(row), row.indexOf(cell), caret);
+      return;
+    }
     cell.focus({ preventScroll: true });
     if (caret !== undefined) this.setCaret(cell, Math.min(caret, cell.textContent.length));
   }
@@ -634,6 +769,7 @@ class RealTable extends MarkdownRenderChild {
   }
 
   redraw(change, r, c) {
+    if (this.plugin.canvasCell?.widget === this) this.plugin.canvasCell.finish();
     // Drop editing state first so a late blur cannot write into the new layout.
     const active = this.containerEl.ownerDocument?.activeElement;
     if (active && this.containerEl.contains(active)) active.blur();
@@ -818,6 +954,7 @@ class RealTable extends MarkdownRenderChild {
     if (!this.dirty) return true;
     this.dirty = false;
     const text = serialize(this.model);
+    this.pendingBody = bodyKey(text);
     // Saving redraws the block, so note where the cursor is to put it back.
     const at = this.containerEl.isConnected ? this.position() : null;
     if (at) {
@@ -853,6 +990,7 @@ class RealTable extends MarkdownRenderChild {
       }
       if (this.containerEl.isConnected) this.showRecovery();
     }
+    this.pendingBody = null;
     return ok;
   }
 
@@ -935,6 +1073,7 @@ module.exports = class RealTablePlugin extends Plugin {
     this.pendingFocus = null;
     this.canvasEditors = new WeakMap();
     this.canvasRecovery = new WeakMap();
+    this.canvasCell = null;
 
     this.registerMarkdownCodeBlockProcessor(LANG, (source, el, ctx) => {
       ctx.addChild(new RealTable(this, el, source, ctx));
@@ -959,6 +1098,10 @@ module.exports = class RealTablePlugin extends Plugin {
         this.pendingFocus = null;
       }, true);
     }
+  }
+
+  onunload() {
+    this.canvasCell?.finish();
   }
 
   insertTable(editor, rows, trigger) {

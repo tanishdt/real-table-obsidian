@@ -25,7 +25,7 @@ Type `/real table` in a note or an editable Canvas text card and select the sugg
 
 To turn a nested bullet into a table, type `/real table` on that bullet. The table stays at that bullet's level; sibling bullets, child bullets, and the rest of the note or card are left alone. If the bullet already has text or a checkbox, it keeps it and the table appears underneath it in the same item. Both tabs and spaces are supported.
 
-You can keep typing through autosave, including after a Canvas card refreshes. If the editor redraws the table, Real Table returns the caret to the same cell and position. Clicking out saves your work without moving focus back into the table.
+You can keep typing through autosave. In Canvas, the editor appears directly over the cell and stays open if the card refreshes or switches to its rendered view. Use **Shift+Enter** for a new line within a cell, or click outside to finish without the table taking focus back.
 
 | Shortcut | Action |
 | --- | --- |
