@@ -36,7 +36,7 @@ Type `/real table` in a note or an editable Canvas text card and select the sugg
 | Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y | Redo |
 | Escape or Ctrl/Cmd+Enter | Leave the table |
 
-Tables are stored in `realtable` code blocks in the owning Markdown note or Canvas text card. Cell edits autosave while you type, including a single character. Clicking outside the table flushes pending changes; you do not need a separate Save button. If Canvas is still editing the card, Real Table writes to its live editor rather than modifying the Canvas file behind it. Keep a backup before converting large or important tables.
+Tables are stored in `realtable` code blocks in the owning Markdown note or Canvas text card. Cell edits autosave while you type, including a single character. Clicking outside the table flushes pending changes; you do not need a separate Save button. If Canvas is still editing the card, Real Table writes to its live editor rather than modifying the Canvas file behind it. Pasting a ready-made `realtable` block and then editing it uses the same autosave. Since 1.0.3, this also works when Obsidian places the card editor inside its own frame. If another editor actually changes the same block before autosave can update it, Real Table keeps the existing source intact and shows **Copy table Markdown** for the unsaved edit. Keep a backup before converting large or important tables.
 
 If Real Table can’t safely find the original block or detects conflicting changes, it leaves the source unchanged and offers **Copy table Markdown**. Paste the copy into a separate note before closing the edited one. A failed save from an older plugin version is not recovered by updating.
 

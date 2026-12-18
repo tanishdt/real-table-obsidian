@@ -97,3 +97,38 @@ test('registered widget assigns an ID and saves through the production flush pat
   assert.equal(await widget.flush(), true);
   assert.match(text(), /\| second edit \| world \|/);
 });
+
+for (const variant of ['text editor', 'text preview', 'file editor', 'nested embed']) {
+  test('saves a pasted block in a Canvas iframe: ' + variant, async () => {
+    const body = 'id: pasted-id\n' + baseline;
+    const original = ['heading', open, body, end, 'footnote'].join('\n');
+    let native = original, editorText = original, saves = 0;
+    const file = variant === 'file editor' ? 'Linked.md' : '';
+    const editing = variant.endsWith('editor');
+    const card = { contains: (el) => [shell, frame].includes(el), getAttribute: () => null };
+    const shell = { closest: (sel) => sel.includes('embed') ? shell : card, getAttribute: () => null };
+    const frame = { closest: (sel) => sel.includes('embed') ? shell : card };
+    const embed = { ownerDocument: { defaultView: { frameElement: frame } }, getAttribute: (key) => key === 'src' ? 'Another.md' : null, parentElement: null };
+    const el = { ownerDocument: { defaultView: { frameElement: frame } }, isConnected: true,
+      closest(sel) { return variant === 'nested embed' && sel.includes('embed') ? embed : null; } };
+    const editor = { getValue: () => editorText, replaceRange(text, from, to) {
+      const lines = editorText.split('\n');
+      lines.splice(from.line, to.line-from.line, ...text.slice(0,-1).split('\n'));
+      editorText = lines.join('\n');
+    } };
+    const node = {
+      nodeEl: card, contentEl: shell, isEditing: editing,
+      getData: () => file ? { type: 'file', file } : { type: 'text', text: native },
+      setText: (next) => { native = next; },
+    };
+    node.child = { node, containerEl: shell, editor: editing ? editor : null, getMode: () => editing ? 'source' : 'preview' };
+    const canvas = { nodes: new Map([['card', node]]), requestSave() { saves++; } };
+    const view = { canvas, contentEl: { contains: (el) => el === card }, file: { path: 'Demo.canvas' } };
+    const plugin = new Plugin();
+    plugin.app = { workspace: { getLeavesOfType: (t) => t === 'canvas' ? [{ view }] : [] },
+      vault: { getAbstractFileByPath() { throw Error('Cannot bypass Canvas owner'); } } };
+    assert.equal(await plugin.write({sourcePath:file}, el, 'pasted-id', body, body.replace('hello','edited')), variant !== 'nested embed');
+    assert.equal(editing ? editorText : native, variant === 'nested embed' ? original : original.replace('hello','edited'));
+    assert.equal(saves, variant === 'text preview' ? 1 : 0);
+  });
+}

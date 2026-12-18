@@ -27,4 +27,4 @@ jobs:
           gh release create "$version" main.js manifest.json styles.css \
             --target "$GITHUB_SHA" \
             --title "Real Table $version" \
-            --notes "Autosave now writes through the owning Canvas text card or its active editor. Typing saves without waiting for blur, and clicking outside flushes pending edits. Keeps recovery available if the source really changed."
+            --notes "Fixes autosave for pasted and newly inserted Real Tables in Obsidian Canvas card editors, including iframe-backed editors. Edits save while typing and flush when you leave the table; genuinely conflicting source edits are preserved."
