@@ -157,6 +157,18 @@ function encloses(outer, inner) {
   return false;
 }
 const canvasCardOf = (el) => closestAcrossFrames(el, '.canvas-node') || closestAcrossFrames(el, '.canvas-node-container');
+const editorScopeOf = (el) => canvasCardOf(el) || closestAcrossFrames(el, '.markdown-source-view');
+function focusedWithin(doc, scope) {
+  // A stale iframe can still report its old activeElement after a click elsewhere.
+  let outer = doc;
+  for (let frame = frameHost(doc?.documentElement), depth = 0; frame && depth < 8; frame = frameHost(frame), depth++) {
+    const parent = frame.ownerDocument, active = parent?.activeElement;
+    if (active && active !== parent.body && active !== frame &&
+        !(scope && encloses(scope, active) && active.closest?.('.cm-content'))) return false;
+    outer = parent;
+  }
+  return outer?.hasFocus?.() ?? true;
+}
 const EMBED = '.internal-embed,.markdown-embed';
 const canvasLeaves = (app) => (app.workspace.getLeavesOfType('canvas') || []).filter((l) => l.view?.canvas);
 function nodeData(node) {
@@ -360,17 +372,29 @@ class RealTable extends MarkdownRenderChild {
     this.owner = resolveCanvas(this.plugin.app, el, this.ctx.sourcePath, this.originalId, this.baseline);
     this.plugin.tables.add(this);
     this.render();
+    this.registerDomEvent(el.ownerDocument, 'pointerdown', () => {
+      this.plugin.pendingFocus = null;
+    }, true);
     const prior = this.owner && this.originalId && this.plugin.canvasRecovery?.get(this.owner.node)?.get(this.originalId);
     if (prior) this.showRecovery(prior);
     const want = this.plugin.pendingFocus;
-    if (want && want.id === this.model.id && (!want.card || want.card === canvasCardOf(el)) && Date.now() < want.until) {
-      window.setTimeout(() => {
-        const active = el.ownerDocument?.activeElement;
-        if (!el.isConnected || this.plugin.pendingFocus !== want || !el.ownerDocument?.hasFocus?.() ||
-            (active && active !== el.ownerDocument?.body && !el.contains(active) && active.isConnected)) return;
+    const scope = editorScopeOf(el);
+    const sameCanvasNode = want?.owner && this.owner?.node === want.owner.node && this.owner?.canvas === want.owner.canvas;
+    if (want && want.id === this.model.id && (want.scope === scope || sameCanvasNode) &&
+        (scope || want.doc === el.ownerDocument) && Date.now() < want.until) {
+      const restore = () => {
+        const doc = el.ownerDocument, active = doc?.activeElement;
+        if (!el.isConnected || this.plugin.pendingFocus !== want || !focusedWithin(doc, scope)) return;
+        const sameEditor = active?.closest?.('.cm-content') &&
+          (scope ? editorScopeOf(active) === scope : active === want.editor);
+        if (active && active !== doc?.body && active.isConnected && !sameEditor && !encloses(el, active)) return;
         this.focusCell(want.row, want.col, want.caret);
         this.plugin.pendingFocus = null;
-      }, 30);
+      };
+      // Let the native editor finish its synchronous redraw before restoring
+      // the cell; the active element may temporarily be the same CM editor.
+      Promise.resolve().then(restore);
+      window.setTimeout(restore, 30);
     }
   }
 
@@ -472,6 +496,7 @@ class RealTable extends MarkdownRenderChild {
   }
 
   readCell(cell) {
+    if ([...cell.childNodes].every((n) => n.nodeType === 3)) return cell.textContent;
     // innerText adds one trailing newline for the browser's own placeholder break.
     return cell.innerText.replace(/\n$/, '');
   }
@@ -500,7 +525,16 @@ class RealTable extends MarkdownRenderChild {
     const range = cell.ownerDocument.createRange();
     range.selectNodeContents(cell);
     range.setEnd(sel.anchorNode, sel.anchorOffset);
-    return range.toString().length;
+    if ([...cell.childNodes].every((n) => n.nodeType === 3)) return range.toString().length;
+    // Contenteditable represents multiline input with divs and breaks.
+    // Range.toString() counts only text nodes, so it loses those newlines.
+    const doc = cell.ownerDocument;
+    const probe = doc.createElement('div');
+    probe.style.cssText = 'position:fixed;left:-99999px;top:0;white-space:pre-wrap;opacity:0;pointer-events:none';
+    probe.append(range.cloneContents());
+    doc.body.append(probe);
+    try { return this.readCell(probe).length; }
+    finally { probe.remove(); }
   }
 
   insertText(cell, text) {
@@ -787,7 +821,13 @@ class RealTable extends MarkdownRenderChild {
     // Saving redraws the block, so note where the cursor is to put it back.
     const at = this.containerEl.isConnected ? this.position() : null;
     if (at) {
-      this.plugin.pendingFocus = { id: this.model.id, row: at.r, col: at.c, caret: this.getCaret(this.cells[at.r][at.c]), host: this.containerEl, card: canvasCardOf(this.containerEl), until: Date.now() + 2000 };
+      const doc = this.containerEl.ownerDocument;
+      const scope = editorScopeOf(this.containerEl);
+      const cell = this.cells[at.r][at.c];
+      const anchor = doc.defaultView?.getSelection()?.anchorNode;
+      this.plugin.pendingFocus = { id: this.model.id, row: at.r, col: at.c,
+        caret: cell.contains(anchor) ? this.getCaret(cell) : this.readCell(cell).length,
+        owner: this.owner, scope, doc, until: Date.now() + 2000 };
     }
     let ok = false;
     try {
@@ -817,6 +857,7 @@ class RealTable extends MarkdownRenderChild {
   }
 
   leave() {
+    if (this.plugin.pendingFocus?.id === this.model.id) this.plugin.pendingFocus = null;
     const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
     this.containerEl.ownerDocument?.activeElement?.blur();
     this.flush().then((ok) => {
@@ -914,8 +955,8 @@ module.exports = class RealTablePlugin extends Plugin {
 
     this.registerDomEvent(window, 'blur', () => this.tables.forEach((t) => t.flush()));
     if (typeof document !== 'undefined') {
-      this.registerDomEvent(document, 'pointerdown', (e) => {
-        if (this.pendingFocus?.host && !encloses(this.pendingFocus.host, e.target)) this.pendingFocus = null;
+      this.registerDomEvent(document, 'pointerdown', () => {
+        this.pendingFocus = null;
       }, true);
     }
   }
@@ -933,9 +974,17 @@ module.exports = class RealTablePlugin extends Plugin {
     }
     const model = normalize({ id: newId(), widths: [], heights: [], rows: rows || [['', '', ''], ['', '', ''], ['', '', '']] }, this.settings.columnWidth);
     const ins = buildInsert(editor.getLine(cursor.line), cursor.ch, model, trigger?.end.ch, cursor.line < (editor.lastLine?.() ?? cursor.line));
-    this.pendingFocus = { id: model.id, row: 0, col: 0, until: Date.now() + 2000 };
-    editor.replaceRange(ins.text, { line: cursor.line, ch: 0 }, { line: cursor.line, ch: editor.getLine(cursor.line).length });
-    editor.setCursor({ line: cursor.line + ins.cursorLine, ch: ins.cursorCh });
+    this.pendingFocus = { id: model.id, row: 0, col: 0, scope: editorScopeOf(focus), doc: focus?.ownerDocument, editor: focus?.closest?.('.cm-content'), until: Date.now() + 2000 };
+    const from = { line: cursor.line, ch: 0 };
+    const to = { line: cursor.line, ch: editor.getLine(cursor.line).length };
+    const caret = { line: cursor.line + ins.cursorLine, ch: ins.cursorCh };
+    // Apply the final cursor position with the insertion. Live Preview should
+    // not render an intermediate transaction with the caret inside the fence.
+    if (typeof editor.transaction === 'function') editor.transaction({ changes: [{ from, to, text: ins.text }], selection: { from: caret, to: caret } });
+    else {
+      editor.replaceRange(ins.text, from, to);
+      editor.setCursor(caret);
+    }
   }
 
   convertTable(editor) {

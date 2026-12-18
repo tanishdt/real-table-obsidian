@@ -27,4 +27,4 @@ jobs:
           gh release create "$version" main.js manifest.json styles.css \
             --target "$GITHUB_SHA" \
             --title "Real Table $version" \
-            --notes "Insert a Real Table inside a deeply nested bullet without changing the surrounding list. Works with tabs or spaces in notes and Canvas text cards. Existing bullet text stays in the item, and the table remains editable."
+            --notes "Keep the caret in the same table cell when Canvas redraws it during autosave. Apply nested insertion and its final cursor position together so the editor does not briefly enter the table's source fence."

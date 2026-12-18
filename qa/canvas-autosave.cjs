@@ -3,8 +3,9 @@ const { readFileSync } = require('node:fs');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
-function fixture({mode,source}) {
-  const nested=mode==='iframe-nested', framed=mode.startsWith('iframe-'), pasted=framed&&!nested;
+function fixture({mode,source,css}) {
+  const restore=mode==='iframe-focus-refresh';
+  const nested=mode==='iframe-nested'||restore, framed=mode.startsWith('iframe-'), pasted=framed&&!nested;
   const root=document.querySelector('#card');
   const shell=root.querySelector('#source');
   let doc=document, owner=window;
@@ -14,6 +15,7 @@ function fixture({mode,source}) {
     frame.id='card-editor-frame';frame.style='width:100%;height:440px;border:0';shell.append(frame);
     doc=frame.contentDocument; owner=frame.contentWindow;
     doc.body.innerHTML='<div id="cmhost"></div><div id="table"></div>';
+    const style=doc.createElement('style');style.textContent=css;doc.head.append(style);
   }
   const proto=owner.HTMLElement.prototype;
   proto.addClass = function(cls){this.classList.add(cls);};
@@ -34,7 +36,26 @@ function fixture({mode,source}) {
   const code=new window.CM.EditorView({doc:above+'\n'+(pasted?'':target)+'\n'+below,parent:framed?doc.querySelector('#cmhost'):shell,root:doc});
   const pos=(o)=>{const l=code.state.doc.lineAt(o);return {line:l.number-1,ch:o-l.from};};
   const off=(p)=>code.state.doc.line(p.line+1).from+p.ch;
-  const editor={getValue:()=>code.state.doc.toString(),lastLine:()=>code.state.doc.lines-1,getLine:l=>code.state.doc.line(l+1).text,getCursor:()=>pos(code.state.selection.main.head),setCursor:p=>code.dispatch({selection:{anchor:off(p)}}),replaceRange:(insert,a,b=a)=>code.dispatch({changes:{from:off(a),to:off(b),insert}})};
+  let usedTransaction=false;
+  const editor={getValue:()=>code.state.doc.toString(),lastLine:()=>code.state.doc.lines-1,getLine:l=>code.state.doc.line(l+1).text,getCursor:()=>pos(code.state.selection.main.head),setCursor:p=>code.dispatch({selection:{anchor:off(p)}}),transaction({changes:[change],selection}){
+    const from=off(change.from),to=off(change.to);
+    const old=code.state.doc.toString();
+    const next=old.slice(0,from)+change.text+old.slice(to);
+    const lines=next.split('\n');
+    const {line,ch}=selection.from;
+    if(nested&&!lines[line].includes('Child after table')) throw Error('Caret must not enter the table fence');
+    const anchor=lines.slice(0,line).reduce((sum,value)=>sum+value.length+1,ch);
+    code.dispatch({changes:{from,to,insert:change.text},selection:{anchor}});
+    usedTransaction=true;
+  },replaceRange(insert,a,b=a){
+    const focusedCell=doc.activeElement?.matches('.real-table-cell') && doc.hasFocus();
+    code.dispatch({changes:{from:off(a),to:off(b),insert}});
+    if(restore && child) {
+      // Host reclaims focus and recreates its rendered code block on every write.
+      if(focusedCell) code.focus();
+      render();
+    }
+  }};
   let nativeText='',savedText='',saves=0,lastWriteAt=0,notices=[],child;
   const node={id:'first',type:'text',isEditing:true,nodeEl:card,getData(){return {id:this.id,type:'text',text:nativeText,color:'4'};},setData(data){if(data.color!=='4')throw Error('lost card metadata');nativeText=data.text;},};
   if(framed){
@@ -89,6 +110,7 @@ function fixture({mode,source}) {
         if(!info)throw Error('slash suggestion did not trigger');
         plugin.suggest.context={...info,editor};plugin.suggest.selectSuggestion();
         if(!editor.getValue().includes('\x60\x60\x60realtable'))throw Error('slash insertion did not create realtable');
+        if(!usedTransaction)throw Error('slash insertion must update source and caret in one transaction');
       }
       nativeText=savedText=editor.getValue();
       if(mode.startsWith('native-')){
@@ -113,14 +135,40 @@ function fixture({mode,source}) {
  const css=readFileSync(path.join(__dirname,'../styles.css'),'utf8');
  const cm=readFileSync(process.env.RT_CM_BUNDLE,'utf8');
  try{
-   for(const mode of (process.env.RT_MODES||'active-editor,native-unmapped,native-conflict,iframe-editor,iframe-preview'+(process.env.RT_MD_BUNDLE?',iframe-nested':'')).split(',')){
+   for(const mode of (process.env.RT_MODES||'active-editor,native-unmapped,native-conflict,iframe-editor,iframe-preview'+(process.env.RT_MD_BUNDLE?',iframe-nested,iframe-focus-refresh':'')).split(',')){
      const p=await b.newPage({viewport:{width:760,height:680}});
      p.setDefaultTimeout(5000);
      const errors=[];p.on('pageerror',e=>errors.push(e.message));
      await p.setContent('<button id="out">Outside table</button><main id="canvas"><article class="canvas-node" id="card" data-node-id="first"><div id="source"></div><div id="table"></div></article><article id="neighbor" class="canvas-node" data-node-id="other"></article></main>');
      await p.addStyleTag({content:css});await p.addScriptTag({content:cm});
-     if(mode==='iframe-nested') await p.addScriptTag({path:process.env.RT_MD_BUNDLE});
-     await p.evaluate(fixture,{mode,source});await p.evaluate(()=>rt.boot());
+     if(mode==='iframe-nested'||mode==='iframe-focus-refresh') await p.addScriptTag({path:process.env.RT_MD_BUNDLE});
+     await p.evaluate(fixture,{mode,source,css});await p.evaluate(()=>rt.boot());
+     if(mode==='iframe-focus-refresh'){
+       const cell=p.frameLocator('#card-editor-frame').locator('.real-table-cell').first();
+       await cell.click();await p.keyboard.type('a');
+       await p.waitForFunction(()=>rt.read().includes('| a |'));
+       await p.waitForFunction(()=>document.querySelector('iframe').contentDocument.activeElement.matches('.real-table-cell'),null,{timeout:1200});
+       await p.keyboard.type('bc');await p.keyboard.press('Shift+Enter');await p.keyboard.type('new line');
+       await p.waitForFunction(()=>rt.read().includes('abc\\nnew line')).catch(async error=> {
+         console.log(await p.evaluate(()=>({source:rt.read(),cell:document.querySelector('iframe').contentDocument.activeElement.outerHTML.slice(0,700)})));
+         throw error;
+       });
+       await p.waitForFunction(()=>document.querySelector('iframe').contentDocument.activeElement.matches('.real-table-cell'),null,{timeout:1200});
+       await p.keyboard.type('!');
+       await p.locator('#out').click();
+       await p.waitForFunction(()=>rt.read().includes('abc\\nnew line!')).catch(async error=> {
+         console.log(await p.evaluate(()=>({source:rt.read(),notices:rt.notices()})));
+         throw error;
+       });
+       assert(await p.locator('#out').evaluate(el=>el===document.activeElement),'autosave must not steal focus after clicking out');
+       await p.evaluate(()=>{rt.endEditing();rt.render();});
+       assert.equal(await cell.innerText(),'abc\nnew line!');
+       const {saved,above,below,notices}=await p.evaluate(()=>({saved:rt.saved(),above:rt.above,below:rt.below,notices:rt.notices()}));
+       assert(saved.startsWith(above+'\n'));assert(saved.endsWith('\n'+below));
+       assert.deepEqual(notices,[]);assert.deepEqual(errors,[]);
+       console.log(mode+' retained the caret through forced refreshes, pause, multiline typing, and click-outside');
+       await p.close();continue;
+     }
      if(mode==='iframe-nested'){
        const cell=p.frameLocator('#card-editor-frame').locator('.real-table-cell').first();
        await cell.click();await p.keyboard.type('Nested edit');await p.locator('#out').click();
